@@ -4,7 +4,18 @@ import os
 import time
 from pathlib import Path
 
-HOME = Path(os.environ.get("H_HOME", Path.home() / ".h"))
+def _home():
+    """Store location: $H_HOME, else the nearest ancestor containing .h/,
+    else ~/.h. `mkdir .h` in a repo gives it its own sessions and memory."""
+    if env := os.environ.get("H_HOME"):
+        return Path(env)
+    for d in (Path.cwd(), *Path.cwd().parents):
+        if (d / ".h").is_dir():
+            return d / ".h"
+    return Path.home() / ".h"
+
+
+HOME = _home()
 SESSIONS = HOME / "sessions"
 MEMORY = HOME / "MEMORY.md"
 HISTORY = HOME / "history"

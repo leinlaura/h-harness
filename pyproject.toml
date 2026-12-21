@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "h-harness"
+version = "0.1.0"
+description = "A minimal agent harness: one bash tool, memory the model keeps itself."
+requires-python = ">=3.10"
+dependencies = ["openai>=1.50", "rich>=13.7", "prompt-toolkit>=3.0"]
+
+[project.scripts]
+h = "h.main:main"
+
+[tool.setuptools]
+packages = ["h"]

@@ -1,0 +1,123 @@
+"""h — a minimal agent harness. `h` to talk, `h -p` for headless."""
+import argparse
+import os
+import sys
+
+from . import agent, store
+from .ui import UI
+
+HELP = """\
+/quit        end the session
+/new         start a fresh session
+/remember X  save X to memory
+/memory      show memory file
+/status      context + time meter
+/help        this text"""
+
+
+def slash(line, ui, state):
+    """Returns 'quit', 'new', or None (continue)."""
+    cmd, _, arg = line.partition(" ")
+    if cmd in ("/quit", "/exit", "/q"):
+        return "quit"
+    if cmd == "/new":
+        return "new"
+    if cmd == "/remember" and arg:
+        store.remember(arg)
+        ui.info(f"remembered: {arg}")
+    elif cmd == "/memory":
+        ui.info(store.MEMORY.read_text() if store.MEMORY.exists() else "(no memory yet)")
+    elif cmd == "/status":
+        ui.status(state["model"])
+    else:
+        ui.info(HELP)
+
+
+def chat(cli, mdl, sess=None, first=None):
+    ui, sess = UI(), sess or store.Session.create()
+    state = {"model": mdl}
+    messages = [{"role": "system", "content": agent.SYSTEM.format(cwd=os.getcwd(), mem=store.MEMORY)}]
+    messages += sess.messages()
+    pending = first
+    try:
+        while True:
+            if pending is None:
+                try:
+                    pending = ui.ask()
+                except (EOFError, KeyboardInterrupt):
+                    break
+            if not pending:
+                pending = None
+                continue
+            if pending.startswith("/"):
+                act = slash(pending, ui, state)
+                pending = None
+                if act == "quit":
+                    break
+                if act == "new":
+                    finish(cli, mdl, sess)
+                    sess = store.Session.create()
+                    messages[:] = messages[:1]
+                continue
+            sess.log(k="user", text=pending)
+            messages.append({"role": "user", "content": pending})
+            agent.run(cli, mdl, messages, sess, ui)
+            ui.status(mdl)
+            pending = None
+    except KeyboardInterrupt:
+        pass
+    finish(cli, mdl, sess, ui)
+
+
+def finish(cli, mdl, sess, ui=None):
+    if not sess.events():
+        return
+    md = sess.write_md()
+    (ui or UI()).info(f"transcript → {md}")
+    try:
+        agent.distill(cli, mdl, sess)
+    except Exception as e:
+        (ui or UI()).info(f"memory distill skipped: {e}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="h", description=__doc__)
+    ap.add_argument("cmd", nargs="?", help="sessions | show <id> | memory")
+    ap.add_argument("arg", nargs="?")
+    ap.add_argument("-p", "--prompt", help="headless: run this task and exit ('-' for stdin)")
+    ap.add_argument("-c", "--continue", dest="cont", action="store_true", help="continue last session")
+    a = ap.parse_args()
+
+    if a.cmd == "sessions":
+        for s in store.Session.all():
+            print(f"{s.path.stem}  {s.first_prompt()[:60]}")
+        return
+    if a.cmd == "show":
+        sess = store.Session.last() if not a.arg else store.Session(store.SESSIONS / f"{a.arg}.jsonl")
+        if sess:
+            print(sess.render_md())
+        return
+    if a.cmd == "memory":
+        print(store.MEMORY.read_text() if store.MEMORY.exists() else "(no memory yet)")
+        return
+
+    cli = agent.client()
+    mdl = agent.model(cli)
+
+    if a.prompt:
+        task = sys.stdin.read() if a.prompt == "-" else a.prompt
+        sess = store.Session.last() if a.cont else store.Session.create()
+        sess = sess or store.Session.create()
+        messages = [{"role": "system", "content": agent.SYSTEM.format(cwd=os.getcwd(), mem=store.MEMORY)}]
+        messages += sess.messages()
+        sess.log(k="user", text=task)
+        messages.append({"role": "user", "content": task})
+        agent.run(cli, mdl, messages, sess, UI(headless=True))
+        finish(cli, mdl, sess)
+        return
+
+    chat(cli, mdl, sess=store.Session.last() if a.cont else None)
+
+
+if __name__ == "__main__":
+    main()

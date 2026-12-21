@@ -6,22 +6,42 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.text import Text
 from prompt_toolkit import PromptSession
+from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
 from . import store
 
 
+class SlashCompleter(Completer):
+    """Type / to see every command; filters as you type."""
+
+    def __init__(self, commands):
+        self.commands = commands
+
+    def get_completions(self, document, _):
+        text = document.text_before_cursor
+        if text.startswith("/") and " " not in text:
+            for cmd, desc in self.commands:
+                if cmd.startswith(text):
+                    yield Completion(cmd, start_position=-len(text), display_meta=desc)
+
+
 class UI:
-    def __init__(self, headless=False):
+    def __init__(self, headless=False, commands=()):
         self.c = Console(stderr=True, highlight=False)
         self.headless = headless
         self.t0 = time.time()
         self.ctx = 0
         self._prompt = None
+        self._commands = commands
 
     def ask(self):
         if self._prompt is None:
-            self._prompt = PromptSession(history=FileHistory(str(store.HISTORY)))
+            self._prompt = PromptSession(
+                history=FileHistory(str(store.HISTORY)),
+                completer=SlashCompleter(self._commands),
+                complete_while_typing=True,
+            )
         return self._prompt.prompt("\n❯ ").strip()
 
     def reply(self, events):

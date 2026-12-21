@@ -6,13 +6,15 @@ import sys
 from . import agent, store
 from .ui import UI
 
-HELP = """\
-/quit        end the session
-/new         start a fresh session
-/remember X  save X to memory
-/memory      show memory file
-/status      context + time meter
-/help        this text"""
+COMMANDS = [
+    ("/quit", "end the session"),
+    ("/new", "start a fresh session"),
+    ("/remember", "save text to memory"),
+    ("/memory", "show memory file"),
+    ("/status", "context + time meter"),
+    ("/help", "show commands"),
+]
+HELP = "\n".join(f"{c:<11} {d}" for c, d in COMMANDS)
 
 
 def slash(line, ui, state):
@@ -34,7 +36,7 @@ def slash(line, ui, state):
 
 
 def chat(cli, mdl, sess=None, first=None):
-    ui, sess = UI(), sess or store.Session.create()
+    ui, sess = UI(commands=COMMANDS), sess or store.Session.create()
     state = {"model": mdl}
     messages = [{"role": "system", "content": agent.SYSTEM.format(cwd=os.getcwd(), mem=store.MEMORY)}]
     messages += sess.messages()

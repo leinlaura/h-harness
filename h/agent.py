@@ -2,6 +2,7 @@
 import os
 import re
 import subprocess
+import sys
 import time
 from openai import OpenAI
 
@@ -32,7 +33,7 @@ Below is your memory file and a finished session. Rewrite the memory file: fold 
 
 def client():
     return OpenAI(
-        base_url=os.environ.get("H_BASE", "http://127.0.0.1:8080/v1"),
+        base_url=os.environ.get("H_BASE", "http://localhost:9931/v1"),
         api_key=os.environ.get("H_KEY", "local"),
     )
 
@@ -40,7 +41,10 @@ def client():
 def model(cli):
     if m := os.environ.get("H_MODEL"):
         return m
-    return cli.models.list().data[0].id
+    try:
+        return cli.models.list().data[0].id
+    except Exception:
+        sys.exit(f"h: can't reach {cli.base_url} — is `llama serve` running?")
 
 
 def stream(cli, mdl, messages):

@@ -63,6 +63,13 @@ class UI:
         self.c.print(grid)
         self.c.rule(style="dim")
 
+    def fresh(self, mdl, cwd):
+        """Wipe the screen and meter, show the banner — for /new."""
+        self.c.clear()
+        self.t0 = time.time()
+        self.ctx = 0
+        self.banner(mdl, cwd)
+
     def ask(self):
         if self._prompt is None:
             self._prompt = PromptSession(

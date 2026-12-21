@@ -61,6 +61,7 @@ def chat(cli, mdl, sess=None, first=None):
                     finish(cli, mdl, sess)
                     sess = store.Session.create()
                     messages[:] = messages[:1]
+                    ui.fresh(mdl, os.getcwd())
                 continue
             sess.log(k="user", text=pending)
             messages.append({"role": "user", "content": pending})

@@ -2,6 +2,7 @@
 import argparse
 import os
 import sys
+import threading
 
 from . import agent, store
 from .ui import UI
@@ -58,10 +59,10 @@ def chat(cli, mdl, sess=None, first=None):
                 if act == "quit":
                     break
                 if act == "new":
-                    finish(cli, mdl, sess)
+                    ui.fresh(mdl, os.getcwd())
+                    finish(cli, mdl, sess, ui, background=True)
                     sess = store.Session.create()
                     messages[:] = messages[:1]
-                    ui.fresh(mdl, os.getcwd())
                 continue
             sess.log(k="user", text=pending)
             messages.append({"role": "user", "content": pending})
@@ -73,15 +74,26 @@ def chat(cli, mdl, sess=None, first=None):
     finish(cli, mdl, sess, ui)
 
 
-def finish(cli, mdl, sess, ui=None):
+def finish(cli, mdl, sess, ui=None, background=False):
+    """Write the transcript, then fold the session into MEMORY.md.
+    background=True distills in a thread (mid-session /new); the
+    synchronous path shows a spinner so slow models don't look hung."""
     if not sess.events():
         return
     md = sess.write_md()
     (ui or UI()).info(f"transcript → {md}")
-    try:
-        agent.distill(cli, mdl, sess)
-    except Exception as e:
-        (ui or UI()).info(f"memory distill skipped: {e}")
+
+    def job():
+        try:
+            agent.distill(cli, mdl, sess)
+        except Exception as e:
+            (ui or UI()).info(f"memory distill skipped: {e}")
+
+    if background:
+        threading.Thread(target=job, daemon=True).start()
+    else:
+        with (ui or UI()).c.status("[dim]distilling memory…[/]", spinner="dots"):
+            job()
 
 
 def main():

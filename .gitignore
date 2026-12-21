@@ -1,4 +1,5 @@
 harness/
 __pycache__/
+h/__pycache__/
 *.egg-info/
 *.pyc

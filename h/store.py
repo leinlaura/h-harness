@@ -23,7 +23,7 @@ HISTORY = HOME / "history"
 
 class Session:
     """One conversation. The .jsonl event log is the source of truth;
-    the sibling .md is the human-readable transcript."""
+    render_md() produces a readable view on demand (`h show`)."""
 
     def __init__(self, path):
         self.path = Path(path)
@@ -77,11 +77,6 @@ class Session:
             elif e["k"] == "out":
                 parts.append(f"\n```console\n$ {e['cmd']}\n{e['out']}\n```\n")
         return "".join(parts)
-
-    def write_md(self):
-        md = self.path.with_suffix(".md")
-        md.write_text(self.render_md())
-        return md
 
 
 def remember(text):

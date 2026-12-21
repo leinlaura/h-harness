@@ -75,13 +75,12 @@ def chat(cli, mdl, sess=None, first=None):
 
 
 def finish(cli, mdl, sess, ui=None, background=False):
-    """Write the transcript, then fold the session into MEMORY.md.
+    """Log the session path, then fold the session into MEMORY.md.
     background=True distills in a thread (mid-session /new); the
     synchronous path shows a spinner so slow models don't look hung."""
     if not sess.events():
         return
-    md = sess.write_md()
-    (ui or UI()).info(f"transcript → {md}")
+    (ui or UI()).info(f"session → {sess.path}")
 
     def job():
         try:

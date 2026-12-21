@@ -13,6 +13,7 @@ COMMANDS = [
     ("/remember", "save text to memory"),
     ("/memory", "show memory file"),
     ("/status", "context + time meter"),
+    ("/sessions", "list past sessions"),
     ("/help", "show commands"),
 ]
 HELP = "\n".join(f"{c:<11} {d}" for c, d in COMMANDS)
@@ -32,6 +33,9 @@ def slash(line, ui, state):
         ui.info(store.MEMORY.read_text() if store.MEMORY.exists() else "(no memory yet)")
     elif cmd == "/status":
         ui.status(state["model"])
+    elif cmd == "/sessions":
+        lines = [f"{s.path.stem}  {s.first_prompt()[:60]}" for s in store.Session.all()[-10:]]
+        ui.info("\n".join(lines) if lines else "(no past sessions)")
     else:
         ui.info(HELP)
 

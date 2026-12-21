@@ -1,9 +1,13 @@
 """The agent: one bash tool expressed as fenced blocks the model emits."""
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
+import urllib.request
+from pathlib import Path
 from openai import OpenAI
 
 from . import store
@@ -38,13 +42,65 @@ def client():
     )
 
 
+def _root(cli):
+    """Router base without the /v1 suffix — for /health and /models."""
+    return str(cli.base_url).rstrip("/").removesuffix("/v1")
+
+
+def catalog(cli):
+    """Every model the router can serve: id -> status (loaded, unloaded, …)."""
+    try:
+        with urllib.request.urlopen(_root(cli) + "/models", timeout=5) as r:
+            return {m["id"]: m["status"]["value"] for m in json.load(r)["data"]}
+    except Exception:
+        return {}
+
+
+def llama_bin():
+    p = os.environ.get("H_LLAMA") or shutil.which("llama")
+    if p:
+        return p
+    p = Path.home() / "llama.cpp/build/bin/llama"
+    return str(p) if p.is_file() else None
+
+
+def ensure_server(info):
+    """Bring up the llama service (llama serve's router) if unreachable."""
+    try:
+        urllib.request.urlopen(_root(client()) + "/health", timeout=2)
+        return
+    except Exception:
+        pass
+    b = llama_bin()
+    if not b:
+        sys.exit("h: llama service down and no `llama` binary found — set H_LLAMA=/path/to/llama")
+    info("starting llama service…")
+    subprocess.Popen([b, "service", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(50):
+        try:
+            urllib.request.urlopen(_root(client()) + "/health", timeout=2)
+            return
+        except Exception:
+            time.sleep(0.2)
+    sys.exit("h: llama service failed to start")
+
+
 def model(cli):
     if m := os.environ.get("H_MODEL"):
         return m
-    try:
-        return cli.models.list().data[0].id
-    except Exception:
-        sys.exit(f"h: can't reach {cli.base_url} — is `llama serve` running?")
+    cat = catalog(cli)
+    for mid, status in cat.items():
+        if status == "loaded":
+            return mid
+    if cat:
+        return next(iter(cat))  # unloaded: router autoloads on first request
+    sys.exit("h: no models cached — `llama download -hf <model>` first")
+
+
+def warm(cli, mdl):
+    """Trigger the router's autoload with a throwaway request."""
+    cli.chat.completions.create(
+        model=mdl, messages=[{"role": "user", "content": "hi"}], max_tokens=1)
 
 
 def stream(cli, mdl, messages):
@@ -75,9 +131,13 @@ def bash(cmd):
     return out or "(no output)"
 
 
+NUDGE_AT, MAX_STEPS = 15, 25
+
+
 def run(cli, mdl, messages, sess, ui):
     """Reply → execute any sh blocks → feed output back. Ends when the
-    model answers with no blocks."""
+    model answers with no blocks, or MAX_STEPS is hit."""
+    steps = 0
     while True:
         text, usage = ui.reply(stream(cli, mdl, messages))
         sess.log(k="asst", text=text)
@@ -85,6 +145,13 @@ def run(cli, mdl, messages, sess, ui):
         blocks = [b.strip() for b in BLOCK.findall(text)]
         if not blocks:
             return usage
+        steps += len(blocks)
+        if steps >= MAX_STEPS:
+            ui.info(f"step limit ({MAX_STEPS}) reached — stopping")
+            return usage
+        if steps >= NUDGE_AT:
+            messages.append({"role": "user", "content":
+                "You have run many commands. Reply with your final answer now — no more code blocks."})
         for cmd in blocks:
             out = bash(cmd)
             ui.tool(cmd, out)

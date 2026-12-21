@@ -12,6 +12,7 @@ COMMANDS = [
     ("/new", "start a fresh session"),
     ("/remember", "save text to memory"),
     ("/memory", "show memory file"),
+    ("/model", "list or switch model"),
     ("/status", "context + time meter"),
     ("/sessions", "list past sessions"),
     ("/help", "show commands"),
@@ -33,6 +34,29 @@ def slash(line, ui, state):
         ui.info(store.MEMORY.read_text() if store.MEMORY.exists() else "(no memory yet)")
     elif cmd == "/status":
         ui.status(state["model"])
+    elif cmd == "/model":
+        cat = agent.catalog(state["cli"])
+        if not arg:
+            lines = [
+                f"{'•' if mid == state['model'] else ' '} {mid}"
+                + (f" ({st})" if st != "loaded" else "")
+                for mid, st in cat.items()
+            ]
+            ui.info("\n".join(lines) or "(no models)")
+        else:
+            matches = [mid for mid in cat if arg.lower() in mid.lower()]
+            if not matches:
+                ui.info(f"no model matching '{arg}'")
+            else:
+                state["model"] = matches[0]
+                ui.set_model(matches[0])
+                ui.info(f"model → {matches[0]}")
+                if cat[matches[0]] != "loaded":
+                    with ui.c.status(f"[dim]loading {matches[0]}…[/]", spinner="dots"):
+                        try:
+                            agent.warm(state["cli"], matches[0])
+                        except Exception as e:
+                            ui.info(f"warm-up failed (will autoload on request): {e}")
     elif cmd == "/sessions":
         lines = [f"{s.path.stem}  {s.first_prompt()[:60]}" for s in store.Session.all()[-10:]]
         ui.info("\n".join(lines) if lines else "(no past sessions)")
@@ -41,8 +65,8 @@ def slash(line, ui, state):
 
 
 def chat(cli, mdl, sess=None, first=None):
-    ui, sess = UI(commands=COMMANDS), sess or store.Session.create()
-    state = {"model": mdl}
+    ui, sess = UI(commands=COMMANDS, models=list(agent.catalog(cli))), sess or store.Session.create()
+    state = {"model": mdl, "cli": cli}
     ui.banner(mdl, os.getcwd())
     messages = [{"role": "system", "content": agent.SYSTEM.format(cwd=os.getcwd(), mem=store.MEMORY)}]
     messages += sess.messages()
@@ -70,8 +94,8 @@ def chat(cli, mdl, sess=None, first=None):
                 continue
             sess.log(k="user", text=pending)
             messages.append({"role": "user", "content": pending})
-            agent.run(cli, mdl, messages, sess, ui)
-            ui.status(mdl)
+            agent.run(cli, state["model"], messages, sess, ui)
+            ui.status(state["model"])
             pending = None
     except KeyboardInterrupt:
         pass
@@ -120,6 +144,7 @@ def main():
         print(store.MEMORY.read_text() if store.MEMORY.exists() else "(no memory yet)")
         return
 
+    agent.ensure_server(lambda m: print(m, file=sys.stderr))
     cli = agent.client()
     mdl = agent.model(cli)
 

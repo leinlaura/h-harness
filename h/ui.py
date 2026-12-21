@@ -29,29 +29,39 @@ LOGO = Text("█\n█▀█\n█ █", style="bold bright_cyan")
 class SlashCompleter(Completer):
     """Type / to see every command; filters as you type."""
 
-    def __init__(self, commands):
+    def __init__(self, commands, models=()):
         self.commands = commands
+        self.models = models
 
     def get_completions(self, document, _):
         text = document.text_before_cursor
-        if text.startswith("/") and " " not in text:
+        if text.startswith("/model "):
+            frag = text[len("/model "):]
+            for m in self.models:
+                if m.startswith(frag):
+                    yield Completion(m, start_position=-len(frag), display_meta="model")
+        elif text.startswith("/") and " " not in text:
             for cmd, desc in self.commands:
                 if cmd.startswith(text):
                     yield Completion(cmd, start_position=-len(text), display_meta=desc)
 
 
 class UI:
-    def __init__(self, headless=False, commands=()):
+    def __init__(self, headless=False, commands=(), models=()):
         self.c = Console(stderr=True, highlight=False)
         self.headless = headless
         self.t0 = time.time()
         self.ctx = 0
         self._prompt = None
         self._commands = commands
+        self._models = models
         self.mdl = ""
 
-    def banner(self, mdl, cwd):
+    def set_model(self, mdl):
         self.mdl = mdl.split("/")[-1].split(":")[0].removesuffix("-GGUF")
+
+    def banner(self, mdl, cwd):
+        self.set_model(mdl)
         info = Text.assemble(
             ("h", "bold"), (" · minimal harness\n", "dim"),
             (self.mdl, "cyan"), ("\n", ""),
@@ -74,7 +84,7 @@ class UI:
         if self._prompt is None:
             self._prompt = PromptSession(
                 history=FileHistory(str(store.HISTORY)),
-                completer=SlashCompleter(self._commands),
+                completer=SlashCompleter(self._commands, self._models),
                 complete_while_typing=True,
                 complete_style=CompleteStyle.MULTI_COLUMN,
                 style=STYLE,

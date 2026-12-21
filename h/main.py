@@ -38,6 +38,7 @@ def slash(line, ui, state):
 def chat(cli, mdl, sess=None, first=None):
     ui, sess = UI(commands=COMMANDS), sess or store.Session.create()
     state = {"model": mdl}
+    ui.banner(mdl, os.getcwd())
     messages = [{"role": "system", "content": agent.SYSTEM.format(cwd=os.getcwd(), mem=store.MEMORY)}]
     messages += sess.messages()
     pending = first

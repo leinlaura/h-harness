@@ -4,12 +4,26 @@ from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
+from rich.table import Table
 from rich.text import Text
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
+from prompt_toolkit.shortcuts import CompleteStyle
+from prompt_toolkit.styles import Style
 
 from . import store
+
+STYLE = Style.from_dict({
+    "prompt": "bold ansicyan",
+    "bottom-toolbar": "bg:#1e1e1e #888888",
+    "completion-menu": "bg:#1e1e1e #cccccc",
+    "completion-menu.completion.current": "bg:#005f87 #ffffff",
+    "completion-menu.meta": "bg:#1e1e1e #707070 italic",
+    "completion-menu.meta.current": "bg:#005f87 #d0d0d0 italic",
+})
+
+LOGO = Text("█\n█▀█\n█ █", style="bold bright_cyan")
 
 
 class SlashCompleter(Completer):
@@ -34,6 +48,20 @@ class UI:
         self.ctx = 0
         self._prompt = None
         self._commands = commands
+        self.mdl = ""
+
+    def banner(self, mdl, cwd):
+        self.mdl = mdl.split("/")[-1].split(":")[0].removesuffix("-GGUF")
+        info = Text.assemble(
+            ("h", "bold"), (" · minimal harness\n", "dim"),
+            (self.mdl, "cyan"), ("\n", ""),
+            (f"{cwd} · ", "dim"), ("/ for commands", "dim italic"),
+        )
+        grid = Table.grid(padding=(0, 2))
+        grid.add_row(LOGO, info)
+        self.c.print()
+        self.c.print(grid)
+        self.c.rule(style="dim")
 
     def ask(self):
         if self._prompt is None:
@@ -41,8 +69,13 @@ class UI:
                 history=FileHistory(str(store.HISTORY)),
                 completer=SlashCompleter(self._commands),
                 complete_while_typing=True,
+                complete_style=CompleteStyle.MULTI_COLUMN,
+                style=STYLE,
             )
-        return self._prompt.prompt("\n❯ ").strip()
+        self.c.rule(style="dim")
+        s = int(time.time() - self.t0)
+        bar = f" {self.mdl or 'h'} · ctx {self.ctx//1000}k · {s//60}m{s%60:02d}s "
+        return self._prompt.prompt([("class:prompt", "❯ ")], bottom_toolbar=bar).strip()
 
     def reply(self, events):
         """Consume the stream; render markdown live. Returns (text, usage)."""

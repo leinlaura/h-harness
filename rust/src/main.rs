@@ -1,5 +1,6 @@
 //! h — a minimal agent harness. `h` to talk, `h -p` for headless.
 mod agent;
+mod gui;
 mod store;
 mod ui;
 
@@ -9,6 +10,7 @@ use rustyline::{Context, Editor, Helper, Highlighter, Hinter, Validator};
 use serde_json::json;
 use std::env;
 use std::io::{Read, Write};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// println! panics on SIGPIPE (`h sessions | head`); ignore it instead.
@@ -52,6 +54,21 @@ impl Completer for SlashHelper {
 fn pairs(items: impl Iterator<Item = impl AsRef<str>>) -> Vec<Pair> {
     items.map(|s| Pair { display: s.as_ref().into(), replacement: s.as_ref().into() }).collect()
 }
+
+const USAGE: &str = "h — a minimal agent harness. `h` to talk, `h -p` for headless.
+
+usage: h [-h] [-p PROMPT] [-c] [command]
+
+commands:
+  sessions              list past sessions
+  show [id]             render a session as markdown (latest if omitted)
+  memory                print the memory file
+  gui                   open the web UI (H_GUI_PORT, default 7337)
+
+options:
+  -p, --prompt PROMPT   headless: run this task and exit ('-' for stdin)
+  -c, --continue        continue the last session
+  -h, --help            show this help";
 
 fn help() -> String {
     COMMANDS.iter().map(|(c, d)| format!("{c:<11} {d}")).collect::<Vec<_>>().join("\n")
@@ -186,6 +203,9 @@ fn chat(cli: reqwest::blocking::Client, mdl: String, mut sess: store::Session) {
             |t| ui::tok(t),
             |cmd, out| ui::tool(cmd, out));
         eprintln!();
+        if agent::INTERRUPTED.load(Ordering::SeqCst) {
+            break;
+        }
         if usage > 0 {
             state.ctx = usage;
         }
@@ -203,15 +223,39 @@ fn headless(cli: reqwest::blocking::Client, mdl: String, task: String, sess: sto
     agent::run(&cli, &mdl, &mut messages, &sess,
         |_| {},
         |cmd, out| ui::tool(cmd, out));
-    let last = messages.last().and_then(|v| v["content"].as_str()).unwrap_or("");
+    // Print the last assistant reply (not a trailing tool-output message
+    // if the step limit was hit).
+    let last = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("");
     out(last);
     let state = State { cli, model: mdl, ctx: 0, t0: Instant::now() };
     finish(&state, &sess, false);
 }
 
 fn main() {
+    // Ctrl-C sets a flag the agent checks between steps; a second
+    // press during a stuck operation exits hard.
+    let _ = ctrlc::set_handler(|| {
+        if agent::INTERRUPTED.swap(true, Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+    });
+
     let args: Vec<String> = env::args().skip(1).collect();
     let first = args.first().map(String::as_str).unwrap_or("");
+
+    // -h/--help anywhere, unless it's the value of -p/--prompt.
+    if args.iter().enumerate().any(|(i, a)| {
+        matches!(a.as_str(), "-h" | "--help")
+            && !matches!(args.get(i.wrapping_sub(1)).map(String::as_str), Some("-p") | Some("--prompt"))
+    }) {
+        out(USAGE);
+        return;
+    }
 
     match first {
         "sessions" => {
@@ -229,8 +273,23 @@ fn main() {
         "memory" => {
             out(&std::fs::read_to_string(store::memory_path()).unwrap_or_else(|_| "(no memory yet)".into()));
         }
+        "gui" | "ui" => {
+            let cli = agent::client();
+            agent::ensure_server(&cli, |m| eprintln!("{m}"));
+            let mdl = agent::model(&cli);
+            gui::serve(cli, mdl);
+        }
         _ => {
-            let prompt = args.iter().position(|a| a == "-p" || a == "--prompt").and_then(|i| args.get(i + 1)).cloned();
+            let prompt = args
+                .iter()
+                .position(|a| a == "-p" || a == "--prompt")
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .or_else(|| {
+                    args.iter().find_map(|a| {
+                        a.strip_prefix("--prompt=").or_else(|| a.strip_prefix("-p=")).map(String::from)
+                    })
+                });
             let cont = args.iter().any(|a| a == "-c" || a == "--continue");
 
             let cli = agent::client();

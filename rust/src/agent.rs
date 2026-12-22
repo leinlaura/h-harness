@@ -5,8 +5,9 @@ use std::env;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{exit, Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use crate::store;
 
@@ -14,6 +15,10 @@ const MAX_OUT: usize = 6000;
 const BASH_TIMEOUT: u64 = 120;
 const NUDGE_AT: usize = 15;
 const MAX_STEPS: usize = 25;
+
+/// Set by the SIGINT handler; agent work checks it between steps so
+/// Ctrl-C unwinds to a graceful finish instead of killing the process.
+pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 const SYSTEM: &str = "You are h, an agent in a terminal at {cwd}. To act, emit bash in a fenced block:
 
@@ -46,7 +51,16 @@ fn root() -> String {
 }
 
 pub fn client() -> Client {
-    Client::new()
+    let key = env::var("H_KEY").unwrap_or_else(|_| "local".into());
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")) {
+        headers.insert(reqwest::header::AUTHORIZATION, v);
+    }
+    Client::builder()
+        .default_headers(headers)
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap_or_else(|_| Client::new())
 }
 
 /// Every model the server can serve: (id, status).
@@ -54,7 +68,14 @@ pub fn client() -> Client {
 /// servers only have /v1/models — try both.
 pub fn catalog(cli: &Client) -> Vec<(String, String)> {
     for url in [format!("{}/models", root()), format!("{}/models", base())] {
-        let Ok(v) = cli.get(&url).send().and_then(|r| r.json::<Value>()) else { continue };
+        let Ok(v) = cli
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .and_then(|r| r.json::<Value>())
+        else {
+            continue;
+        };
         if let Some(ms) = v["data"].as_array() {
             return ms
                 .iter()
@@ -88,6 +109,7 @@ fn llama_bin() -> Option<PathBuf> {
 pub fn ensure_server<F: Fn(&str)>(cli: &Client, info: F) {
     let healthy = || {
         cli.get(format!("{}/models", base()))
+            .timeout(Duration::from_secs(2))
             .send()
             .map(|r| r.status().is_success())
             .unwrap_or(false)
@@ -108,6 +130,9 @@ pub fn ensure_server<F: Fn(&str)>(cli: &Client, info: F) {
     for _ in 0..50 {
         if healthy() {
             return;
+        }
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            exit(130);
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -159,7 +184,17 @@ pub fn sh_blocks(text: &str) -> Vec<String> {
     blocks
 }
 
+enum Sse {
+    Tok(String),
+    Usage(u64),
+    Fail(String),
+    End,
+}
+
 /// Stream a completion; on_tok fires per token. Returns (text, prompt_tokens).
+/// The SSE read runs on a worker thread so a stalled connection can't hold
+/// us: we poll the channel and bail on INTERRUPTED within ~50ms. The leaked
+/// worker dies with the process on exit.
 pub fn stream<F: FnMut(&str)>(cli: &Client, mdl: &str, messages: &[Value], mut on_tok: F) -> (String, u64) {
     let body = json!({
         "model": mdl,
@@ -167,32 +202,58 @@ pub fn stream<F: FnMut(&str)>(cli: &Client, mdl: &str, messages: &[Value], mut o
         "stream": true,
         "stream_options": {"include_usage": true},
     });
-    let mut resp = match cli.post(format!("{}/chat/completions", base())).json(&body).send() {
-        Ok(r) => r,
-        Err(e) => return (format!("[request failed: {e}]"), 0),
-    };
-    let (mut text, mut prompt_tokens, mut buf) = (String::new(), 0u64, String::new());
-    let mut chunk = [0u8; 8192];
-    loop {
-        match resp.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                while let Some(i) = buf.find("\n\n") {
-                    let event: String = buf.drain(..i + 2).collect();
-                    for data in event.lines().filter_map(|l| l.strip_prefix("data:").map(str::trim)) {
-                        if data == "[DONE]" {
-                            continue;
-                        }
-                        let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
-                        if let Some(d) = v["choices"][0]["delta"]["content"].as_str() {
-                            text.push_str(d);
-                            on_tok(d);
-                        }
-                        if let Some(u) = v["usage"]["prompt_tokens"].as_u64() {
-                            prompt_tokens = u;
+    let req = cli.post(format!("{}/chat/completions", base())).json(&body);
+    let (tx, rx) = mpsc::channel::<Sse>();
+    std::thread::spawn(move || {
+        let mut resp = match req.send() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(Sse::Fail(e.to_string()));
+                return;
+            }
+        };
+        let mut buf = String::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match resp.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    while let Some(i) = buf.find("\n\n") {
+                        let event: String = buf.drain(..i + 2).collect();
+                        for data in event.lines().filter_map(|l| l.strip_prefix("data:").map(str::trim)) {
+                            if data == "[DONE]" {
+                                continue;
+                            }
+                            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                            if let Some(d) = v["choices"][0]["delta"]["content"].as_str() {
+                                if tx.send(Sse::Tok(d.to_string())).is_err() {
+                                    return;
+                                }
+                            }
+                            if let Some(u) = v["usage"]["prompt_tokens"].as_u64() {
+                                let _ = tx.send(Sse::Usage(u));
+                            }
                         }
                     }
+                }
+            }
+        }
+        let _ = tx.send(Sse::End);
+    });
+    let (mut text, mut prompt_tokens) = (String::new(), 0u64);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Sse::Tok(d)) => {
+                text.push_str(&d);
+                on_tok(&d);
+            }
+            Ok(Sse::Usage(u)) => prompt_tokens = u,
+            Ok(Sse::Fail(e)) => return (format!("[request failed: {e}]"), 0),
+            Ok(Sse::End) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if INTERRUPTED.load(Ordering::Relaxed) {
+                    break;
                 }
             }
         }
@@ -202,20 +263,60 @@ pub fn stream<F: FnMut(&str)>(cli: &Client, mdl: &str, messages: &[Value], mut o
 
 pub fn bash(cmd: &str) -> String {
     let (tx, rx) = mpsc::channel();
+    let pid = Arc::new(AtomicU32::new(0));
+    let pid2 = Arc::clone(&pid);
     let cmd = cmd.to_string();
+    // The command runs on a worker so pipe draining (wait_with_output)
+    // can't deadlock; we poll for completion below. It gets its own
+    // process group so kill reaches children too (sleep, pipelines).
     std::thread::spawn(move || {
-        let _ = tx.send(Command::new("sh").arg("-c").arg(&cmd).output());
-    });
-    let out = match rx.recv_timeout(Duration::from_secs(BASH_TIMEOUT)) {
-        Ok(Ok(o)) => {
-            let mut s = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string();
-            if !o.status.success() {
-                s += &format!("\n[exit {}]", o.status.code().unwrap_or(-1));
-            }
-            s
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(&cmd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
         }
-        Ok(Err(e)) => format!("[exec failed: {e}]"),
-        Err(_) => format!("[timed out after {BASH_TIMEOUT}s]"),
+        let r = command.spawn()
+            .map(|c| {
+                pid2.store(c.id(), Ordering::SeqCst);
+                c.wait_with_output()
+            })
+            .and_then(|r| r);
+        let _ = tx.send(r);
+    });
+    let kill = |msg: String| -> String {
+        let p = pid.load(Ordering::SeqCst);
+        if p != 0 {
+            let _ = Command::new("kill").args(["-TERM", "--", &format!("-{p}")]).status();
+        }
+        msg
+    };
+    let deadline = Instant::now() + Duration::from_secs(BASH_TIMEOUT);
+    let out = loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Ok(o)) => {
+                let mut s = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string();
+                if !o.status.success() {
+                    s += &format!("\n[exit {}]", o.status.code().unwrap_or(-1));
+                }
+                break s;
+            }
+            Ok(Err(e)) => break format!("[exec failed: {e}]"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break "[exec failed]".to_string(),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if INTERRUPTED.load(Ordering::Relaxed) {
+                    break kill("[interrupted]".to_string());
+                }
+                if Instant::now() >= deadline {
+                    break kill(format!("[timed out after {BASH_TIMEOUT}s]"));
+                }
+            }
+        }
     };
     if out.len() > MAX_OUT {
         let mut t = out[..MAX_OUT].to_string();
@@ -240,6 +341,11 @@ where
         let (text, usage) = stream(cli, mdl, messages, &mut on_tok);
         sess.log(json!({"k": "asst", "text": text}));
         messages.push(json!({"role": "assistant", "content": text}));
+        // Interrupted mid-reply: keep the partial text but don't run any
+        // half-streamed command the model may have emitted.
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            return usage;
+        }
         let blocks = sh_blocks(&text);
         if blocks.is_empty() {
             return usage;
@@ -258,6 +364,9 @@ where
             on_tool(&cmd, &out);
             sess.log(json!({"k": "out", "cmd": cmd, "out": out}));
             messages.push(json!({"role": "user", "content": format!("`{cmd}` output:\n```\n{out}\n```")}));
+            if INTERRUPTED.load(Ordering::Relaxed) {
+                return usage;
+            }
         }
     }
 }

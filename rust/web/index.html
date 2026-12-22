@@ -1,0 +1,233 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>h</title>
+<style>
+:root{
+  --bg:#0a0c10; --panel:#12151c; --line:#1f2632;
+  --fg:#d7dee8; --dim:#67717f; --acc:#5fe0cf;
+  --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.6 system-ui,sans-serif;display:flex;flex-direction:column}
+header{display:flex;align-items:center;gap:12px;padding:10px 18px;border-bottom:1px solid var(--line);flex:none}
+.mark{font-family:var(--mono);color:var(--acc);font-weight:700;font-size:13px;line-height:1;white-space:pre}
+h1{font-size:15px;margin:0;font-weight:700}
+.dim{color:var(--dim)}
+#meta{font-family:var(--mono);font-size:11px}
+.spacer{flex:1}
+select,button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:7px;font:12px var(--mono);padding:5px 10px;cursor:pointer}
+select{max-width:200px}
+button:hover,select:hover{border-color:var(--acc)}
+button:disabled{opacity:.4;cursor:default}
+#drawer{display:none;border-bottom:1px solid var(--line);background:var(--panel);max-height:260px;overflow-y:auto;padding:8px 18px;flex:none}
+#drawer.open{display:block}
+#drawer .row{font:12px var(--mono);padding:5px 8px;border-radius:6px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#drawer .row:hover{background:var(--line)}
+#drawer .row .id{color:var(--acc);margin-right:10px}
+#drawer pre{font:12px/1.5 var(--mono);color:var(--dim);margin:6px 0;white-space:pre-wrap}
+main{flex:1;overflow-y:auto}
+.col{max-width:760px;margin:0 auto;padding:24px 18px 12px}
+.you{margin:14px 0 14px 15%;padding:9px 14px;background:var(--panel);border:1px solid var(--line);border-left:2px solid var(--acc);border-radius:10px;white-space:pre-wrap;word-wrap:break-word}
+.asst{margin:14px 0}
+.asst.streaming::after{content:"▍";color:var(--acc);animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.asst p{margin:0 0 8px}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;overflow-x:auto;font:12.5px/1.5 var(--mono)}
+code{font-family:var(--mono);font-size:.92em;color:var(--acc)}
+pre code{color:var(--fg)}
+details{margin:8px 0;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+summary{cursor:pointer;list-style:none;padding:7px 12px;font:12px var(--mono);color:var(--acc);user-select:none}
+summary::-webkit-details-marker{display:none}
+summary::before{content:"› ";color:var(--dim)}
+details[open] summary::before{content:"⌄ "}
+details pre{border:none;border-top:1px solid var(--line);border-radius:0 0 8px 8px;margin:0;max-height:260px;overflow-y:auto}
+footer{flex:none;border-top:1px solid var(--line);padding:12px 18px}
+.composer{max-width:760px;margin:0 auto;display:flex;gap:10px;align-items:flex-end}
+textarea{flex:1;resize:none;background:var(--panel);border:1px solid var(--line);border-radius:10px;color:var(--fg);font:14px/1.5 system-ui,sans-serif;padding:10px 14px;outline:none}
+textarea:focus{border-color:var(--acc)}
+#send,#stop{font-size:15px;padding:9px 14px}
+#stop{display:none}
+#send.acc{border-color:var(--acc);color:var(--acc)}
+.hint{text-align:center;color:var(--dim);font:11px var(--mono);margin-top:6px}
+</style>
+</head>
+<body>
+<header>
+  <div class="mark">█▀█</div><h1>h</h1>
+  <select id="model" title="model"></select>
+  <span id="meta" class="dim"></span>
+  <div class="spacer"></div>
+  <button id="memBtn">memory</button>
+  <button id="sessBtn">sessions</button>
+  <button id="newBtn">+ new</button>
+</header>
+<div id="drawer"></div>
+<main id="chat"><div class="col" id="col"></div></main>
+<footer>
+  <div class="composer">
+    <textarea id="box" rows="1" placeholder="talk to h — enter sends, shift+enter for newline" autofocus></textarea>
+    <button id="send" class="acc">↑</button>
+    <button id="stop">■</button>
+  </div>
+  <div class="hint" id="hint"></div>
+</footer>
+<script>
+const $ = id => document.getElementById(id);
+const col = $("col"), chat = $("chat"), box = $("box");
+const sendBtn = $("send"), stopBtn = $("stop"), meta = $("meta"), hint = $("hint");
+const drawer = $("drawer");
+let busy = false, cur = null, t0 = null, tick = null, ctx = 0;
+
+// --- tiny md: escape, then fenced code, inline code, bold, bullets ---
+function md(src){
+  src = src.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  const blocks = [];
+  src = src.replace(/```(\w*)\n?([\s\S]*?)(?:```|$)/g, (_,l,c) => {
+    blocks.push(`<pre><code>${c.replace(/\n$/,"")}</code></pre>`);
+    return `${blocks.length-1}`;
+  });
+  src = src.replace(/`([^`\n]+)`/g,"<code>$1</code>").replace(/\*\*([^*]+)\*\*/g,"<b>$1</b>");
+  src = src.split(/\n{2,}/).map(p => {
+    p = p.trim(); if(!p) return "";
+    if(/^(- )/.test(p)) p = p.split("\n").map(l => l.startsWith("- ") ? "• " + l.slice(2) : l).join("<br>");
+    else p = p.replace(/\n/g,"<br>");
+    return `<p>${p}</p>`;
+  }).join("");
+  return src.replace(/(\d+)/g, (_,i) => blocks[+i]);
+}
+const esc = s => s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+
+function scrollDown(){ chat.scrollTop = chat.scrollHeight; }
+function addYou(text){
+  const d = document.createElement("div");
+  d.className = "you"; d.textContent = text;
+  col.appendChild(d); scrollDown();
+}
+function addAsst(){
+  const d = document.createElement("div");
+  d.className = "asst streaming"; d.dataset.raw = "";
+  col.appendChild(d); scrollDown();
+  return d;
+}
+function addTool(cmd, out){
+  const d = document.createElement("details");
+  d.innerHTML = `<summary>$ ${esc(cmd)}</summary><pre><code>${esc(out || "(no output)")}</code></pre>`;
+  col.appendChild(d); scrollDown();
+}
+
+function setBusy(b){
+  busy = b;
+  sendBtn.style.display = b ? "none" : "";
+  stopBtn.style.display = b ? "" : "none";
+  box.disabled = false;
+  clearInterval(tick);
+  if(b){
+    t0 = Date.now();
+    tick = setInterval(updateMeta, 500);
+  }
+  if(!b && cur) cur.classList.remove("streaming");
+}
+function updateMeta(){
+  const s = t0 ? Math.floor((Date.now()-t0)/1000) : 0;
+  meta.textContent = `ctx ${Math.round(ctx/1000)}k · ${Math.floor(s/60)}m${String(s%60).padStart(2,"0")}s`;
+}
+
+async function send(){
+  const text = box.value.trim();
+  if(!text || busy) return;
+  box.value = ""; box.rows = 1;
+  addYou(text);
+  setBusy(true); cur = null;
+  try{
+    const r = await fetch("/api/chat", {method:"POST", body:JSON.stringify({text})});
+    const rd = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for(;;){
+      const {done, value} = await rd.read();
+      if(done) break;
+      buf += dec.decode(value, {stream:true});
+      let i;
+      while((i = buf.indexOf("\n")) >= 0){
+        const line = buf.slice(0,i); buf = buf.slice(i+1);
+        if(!line.trim()) continue;
+        const ev = JSON.parse(line);
+        if(ev.k === "tok"){
+          if(!cur) cur = addAsst();
+          cur.dataset.raw += ev.t;
+          cur.innerHTML = md(cur.dataset.raw);
+          scrollDown();
+        } else if(ev.k === "tool"){
+          if(cur){ cur.classList.remove("streaming"); cur = null; }
+          addTool(ev.cmd, ev.out);
+        } else if(ev.k === "done"){
+          ctx = ev.ctx; t0 = null; updateMeta();
+        }
+      }
+    }
+  } finally { setBusy(false); box.focus(); }
+}
+
+async function post(path, body){
+  return (await fetch(path, {method:"POST", body:JSON.stringify(body||{})})).json();
+}
+
+$("newBtn").onclick = async () => {
+  if(busy) return;
+  const r = await post("/api/new");
+  col.innerHTML = ""; ctx = 0; t0 = null; updateMeta();
+  hint.textContent = "new session " + r.session;
+};
+
+$("sessBtn").onclick = async () => {
+  if(drawer.classList.contains("open")){ drawer.classList.remove("open"); return; }
+  const list = await (await fetch("/api/sessions")).json();
+  drawer.innerHTML = list.length
+    ? list.map(s => `<div class="row" data-id="${s.id}"><span class="id">${s.id}</span>${esc(s.prompt)}</div>`).join("")
+    : `<div class="row dim">(no past sessions)</div>`;
+  drawer.classList.add("open");
+  drawer.querySelectorAll(".row[data-id]").forEach(r => r.onclick = () => load(r.dataset.id));
+};
+
+async function load(id){
+  const r = await post("/api/load", {id});
+  drawer.classList.remove("open");
+  col.innerHTML = ""; ctx = 0; t0 = null; updateMeta();
+  for(const e of (r.events || [])){
+    if(e.k === "user") addYou(e.text);
+    else if(e.k === "asst"){
+      const d = addAsst(); d.classList.remove("streaming");
+      d.dataset.raw = e.text; d.innerHTML = md(e.text);
+    }
+    else if(e.k === "out") addTool(e.cmd, e.out);
+  }
+  hint.textContent = "resumed " + r.session;
+}
+
+$("memBtn").onclick = async () => {
+  if(drawer.classList.contains("open")){ drawer.classList.remove("open"); return; }
+  const t = await (await fetch("/api/memory")).text();
+  drawer.innerHTML = `<pre>${esc(t)}</pre>`;
+  drawer.classList.add("open");
+};
+
+stopBtn.onclick = () => post("/api/interrupt");
+sendBtn.onclick = send;
+box.onkeydown = e => { if(e.key === "Enter" && !e.shiftKey){ e.preventDefault(); send(); } };
+box.oninput = () => { box.rows = Math.min(8, box.value.split("\n").length); };
+
+(async () => {
+  const st = await (await fetch("/api/state")).json();
+  ctx = st.ctx; updateMeta();
+  hint.textContent = "session " + st.session;
+  const models = await (await fetch("/api/models")).json();
+  $("model").innerHTML = models.map(m =>
+    `<option value="${esc(m.id)}"${m.id === st.model ? " selected" : ""}>${esc(m.id.split("/").pop())}</option>`).join("");
+  $("model").onchange = e => post("/api/model", {id: e.target.value});
+})();
+</script>
+</body>
+</html>

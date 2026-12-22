@@ -4,3 +4,4 @@ h/__pycache__/
 *.egg-info/
 *.pyc
 .h/
+rust/target/

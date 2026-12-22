@@ -20,6 +20,10 @@ const MAX_STEPS: usize = 25;
 /// Ctrl-C unwinds to a graceful finish instead of killing the process.
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+/// True when h spawned the llama service itself — then it owns the
+/// lifecycle and stops it on exit. A pre-running service is left alone.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
 const SYSTEM: &str = "You are h, an agent in a terminal at {cwd}. To act, emit bash in a fenced block:
 
 ```sh
@@ -127,17 +131,33 @@ pub fn ensure_server<F: Fn(&str)>(cli: &Client, info: F) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+    STARTED.store(true, Ordering::SeqCst);
     for _ in 0..50 {
         if healthy() {
             return;
         }
         if INTERRUPTED.load(Ordering::Relaxed) {
+            stop_service();
             exit(130);
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     eprintln!("h: llama service failed to start");
     exit(1);
+}
+
+/// Stop the llama service if h started it (no-op otherwise).
+pub fn stop_service() {
+    if !STARTED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(bin) = llama_bin() {
+        let _ = Command::new(bin)
+            .args(["service", "stop"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 pub fn model(cli: &Client) -> String {

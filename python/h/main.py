@@ -95,6 +95,8 @@ def chat(cli, mdl, sess=None, first=None):
             sess.log(k="user", text=pending)
             messages.append({"role": "user", "content": pending})
             agent.run(cli, state["model"], messages, sess, ui)
+            if agent.INTERRUPTED.is_set():
+                break
             ui.status(state["model"])
             pending = None
     except KeyboardInterrupt:
@@ -125,7 +127,7 @@ def finish(cli, mdl, sess, ui=None, background=False):
 
 def main():
     ap = argparse.ArgumentParser(prog="h", description=__doc__)
-    ap.add_argument("cmd", nargs="?", help="sessions | show <id> | memory")
+    ap.add_argument("cmd", nargs="?", help="sessions | show <id> | memory | gui")
     ap.add_argument("arg", nargs="?")
     ap.add_argument("-p", "--prompt", help="headless: run this task and exit ('-' for stdin)")
     ap.add_argument("-c", "--continue", dest="cont", action="store_true", help="continue last session")
@@ -148,19 +150,26 @@ def main():
     cli = agent.client()
     mdl = agent.model(cli)
 
-    if a.prompt:
-        task = sys.stdin.read() if a.prompt == "-" else a.prompt
-        sess = store.Session.last() if a.cont else store.Session.create()
-        sess = sess or store.Session.create()
-        messages = [{"role": "system", "content": agent.SYSTEM.format(cwd=os.getcwd(), mem=store.MEMORY)}]
-        messages += sess.messages()
-        sess.log(k="user", text=task)
-        messages.append({"role": "user", "content": task})
-        agent.run(cli, mdl, messages, sess, UI(headless=True))
-        finish(cli, mdl, sess)
-        return
-
-    chat(cli, mdl, sess=store.Session.last() if a.cont else None)
+    try:
+        if a.cmd in ("gui", "ui"):
+            from . import gui
+            gui.serve(cli, mdl)
+        elif a.prompt:
+            task = sys.stdin.read() if a.prompt == "-" else a.prompt
+            sess = store.Session.last() if a.cont else store.Session.create()
+            sess = sess or store.Session.create()
+            messages = [{"role": "system", "content": agent.SYSTEM.format(cwd=os.getcwd(), mem=store.MEMORY)}]
+            messages += sess.messages()
+            sess.log(k="user", text=task)
+            messages.append({"role": "user", "content": task})
+            agent.run(cli, mdl, messages, sess, UI(headless=True))
+            finish(cli, mdl, sess)
+        else:
+            chat(cli, mdl, sess=store.Session.last() if a.cont else None)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        agent.stop_service()
 
 
 if __name__ == "__main__":

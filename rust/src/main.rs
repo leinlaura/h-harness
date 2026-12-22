@@ -241,6 +241,7 @@ fn main() {
     // press during a stuck operation exits hard.
     let _ = ctrlc::set_handler(|| {
         if agent::INTERRUPTED.swap(true, Ordering::SeqCst) {
+            agent::stop_service();
             std::process::exit(130);
         }
     });
@@ -310,6 +311,7 @@ fn main() {
                 let sess = if cont { store::Session::last().unwrap_or_else(store::Session::create) } else { store::Session::create() };
                 chat(cli, mdl, sess);
             }
+            agent::stop_service();
         }
     }
 }

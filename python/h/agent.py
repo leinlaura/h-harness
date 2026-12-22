@@ -3,8 +3,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -15,6 +17,14 @@ from . import store
 BLOCK = re.compile(r"```(?:bash|sh)\s*\n(.*?)```", re.S)
 MAX_OUT = 6000
 TIMEOUT = 120
+
+# Checked between steps and while a command runs; the CLI sets it on
+# Ctrl-C, the GUI's /api/interrupt sets it — work unwinds gracefully.
+INTERRUPTED = threading.Event()
+
+# True when h spawned the llama service itself — then it owns the
+# lifecycle and stops it on exit. A pre-running service is left alone.
+STARTED = False
 
 SYSTEM = """\
 You are h, an agent in a terminal at {cwd}. To act, emit bash in a fenced block:
@@ -74,8 +84,10 @@ def ensure_server(info):
     b = llama_bin()
     if not b:
         sys.exit("h: llama service down and no `llama` binary found — set H_LLAMA=/path/to/llama")
+    global STARTED
     info("starting llama service…")
     subprocess.Popen([b, "service", "start"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    STARTED = True
     for _ in range(50):
         try:
             urllib.request.urlopen(_root(client()) + "/health", timeout=2)
@@ -83,6 +95,16 @@ def ensure_server(info):
         except Exception:
             time.sleep(0.2)
     sys.exit("h: llama service failed to start")
+
+
+def stop_service():
+    """Stop the llama service if h started it (no-op otherwise)."""
+    global STARTED
+    if not STARTED:
+        return
+    STARTED = False
+    if b := llama_bin():
+        subprocess.run([b, "service", "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def model(cli):
@@ -111,6 +133,8 @@ def stream(cli, mdl, messages):
         model=mdl, messages=messages, stream=True,
         stream_options={"include_usage": True},
     ):
+        if INTERRUPTED.is_set():
+            break
         if chunk.choices and chunk.choices[0].delta.content:
             text += chunk.choices[0].delta.content
             yield ("tok", chunk.choices[0].delta.content)
@@ -120,13 +144,39 @@ def stream(cli, mdl, messages):
 
 
 def bash(cmd):
-    try:
-        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=TIMEOUT)
-        out = (p.stdout + p.stderr).strip()
-        if p.returncode:
-            out += f"\n[exit {p.returncode}]"
-    except subprocess.TimeoutExpired:
-        out = f"[timed out after {TIMEOUT}s]"
+    # Own process group (start_new_session) so kill reaches children too
+    # — pipelines, sleeps — mirroring the Rust implementation.
+    p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    deadline = time.time() + TIMEOUT
+    kill = lambda: os.killpg(os.getpgid(p.pid), signal.SIGTERM)  # noqa: E731
+    while True:
+        try:
+            out = (p.communicate(timeout=0.05)[0] or "").strip()
+            if p.returncode:
+                out += f"\n[exit {p.returncode}]"
+            break
+        except subprocess.TimeoutExpired:
+            msg = None
+            if INTERRUPTED.is_set():
+                msg = "[interrupted]"
+            elif time.time() >= deadline:
+                msg = f"[timed out after {TIMEOUT}s]"
+            if msg:
+                try:
+                    kill()
+                except Exception:
+                    p.kill()
+                p.wait()
+                return msg
+        except KeyboardInterrupt:
+            INTERRUPTED.set()
+            try:
+                kill()
+            except Exception:
+                p.kill()
+            p.wait()
+            return "[interrupted]"
     out = out[:MAX_OUT] + ("\n…[truncated]" if len(out) > MAX_OUT else "")
     return out or "(no output)"
 
@@ -142,6 +192,10 @@ def run(cli, mdl, messages, sess, ui):
         text, usage = ui.reply(stream(cli, mdl, messages))
         sess.log(k="asst", text=text)
         messages.append({"role": "assistant", "content": text})
+        # Interrupted mid-reply: keep the partial text but don't run any
+        # half-streamed command the model may have emitted.
+        if INTERRUPTED.is_set():
+            return usage
         blocks = [b.strip() for b in BLOCK.findall(text)]
         if not blocks:
             return usage
@@ -157,6 +211,8 @@ def run(cli, mdl, messages, sess, ui):
             ui.tool(cmd, out)
             sess.log(k="out", cmd=cmd, out=out)
             messages.append({"role": "user", "content": f"`{cmd}` output:\n```\n{out}\n```"})
+            if INTERRUPTED.is_set():
+                return usage
 
 
 def distill(cli, mdl, sess):

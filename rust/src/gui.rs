@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::{agent, store};
 
-const INDEX: &str = include_str!("../web/index.html");
+const INDEX: &str = include_str!("../../web/index.html");
 
 struct Shared {
     sess: store::Session,

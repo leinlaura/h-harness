@@ -1,8 +1,18 @@
+# virtual environments
 harness/
 .venv/
+
+
 __pycache__/
 h/__pycache__/
 *.egg-info/
 *.pyc
+
+# session and memory
 .h/
+
+#rust
 rust/target/
+
+#graphify
+graphify-out/

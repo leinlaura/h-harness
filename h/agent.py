@@ -32,7 +32,7 @@ Rules:
 - Prefer acting over narrating. When the task is done, give a short summary with no code blocks."""
 
 DISTILL = """\
-Below is your memory file and a finished session. Rewrite the memory file: fold in any new durable preferences or project facts worth keeping, drop anything stale. Output ONLY the new memory file, as markdown bullets, under 60 lines."""
+Below is your memory file and a finished session. Output ONLY new durable preferences or project facts worth adding — markdown bullets, one per line, at most 8. If the session taught nothing worth keeping, output the single word NONE."""
 
 
 def client():
@@ -160,9 +160,15 @@ def run(cli, mdl, messages, sess, ui):
 
 
 def distill(cli, mdl, sess):
-    """Post-session: fold what was learned into MEMORY.md."""
+    """Post-session: append new learnings to MEMORY.md (fast, bounded)."""
     old = store.MEMORY.read_text() if store.MEMORY.exists() else "(empty)"
-    prompt = DISTILL + f"\n\n<memory>\n{old}\n</memory>\n\n<session>\n{sess.render_md()[-8000:]}\n</session>"
-    resp = cli.chat.completions.create(model=mdl, messages=[{"role": "user", "content": prompt}])
-    store.MEMORY.parent.mkdir(parents=True, exist_ok=True)
-    store.MEMORY.write_text(resp.choices[0].message.content.strip() + "\n")
+    prompt = DISTILL + f"\n\n<memory>\n{old}\n</memory>\n\n<session>\n{sess.render_md()[-4000:]}\n</session>"
+    resp = cli.chat.completions.create(
+        model=mdl, messages=[{"role": "user", "content": prompt}],
+        max_tokens=200, temperature=0.3)
+    for line in resp.choices[0].message.content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("-", "*", "•")):
+            text = stripped.lstrip("-*• ").strip()
+            if text and not text.upper().startswith("NONE"):
+                store.remember(text)
